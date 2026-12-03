@@ -1,14 +1,14 @@
 """
-让我康康 v2.2.1 - AstrBot 合并转发消息智能分析插件
+让我康康 - AstrBot 合并转发消息智能分析插件
 
 功能：
 - 按需解析：收到合并转发消息仅暂存（零 Token 消耗），LLM 触发时统一解析注入
+- 多层嵌套：内联 content 纯内存递归，仅 id 层走有界协议兜底
 - 纯转发消息（私聊）不触发 LLM，等待用户后续消息一并解析
 - 支持嵌套转发解析与图片内容转述（可开关）
 - 群聊/私聊独立开关与白名单控制
 
 作者: NoFizz
-版本: 2.2.1
 许可证: AGPL-3.0
 """
 
@@ -20,11 +20,15 @@ import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
 
 from .llm_service import LLMService, _provider_label
 from .models import (
     DEFAULT_IMAGE_CAPTION_PROMPT,
+    KIND_MARKER,
+    REASON_ORDER_UNCERTAIN,
+    REASON_TRUNCATED,
+    REASON_UNAVAILABLE,
     ForwardDetectResult,
     ParsedMessage,
     ProcessingResult,
@@ -51,6 +55,17 @@ _CAPTION_TIMEOUT = 120  # 图片转述超时
 _MAX_TOTAL_CHARS = 20000  # 合并文本总字符上限
 _MAX_TOTAL_IMAGES = 20  # 直通/转述图片总数上限
 
+# 明确属于程序缺陷的异常集合：必须向调用者显式失败，不能伪装成"资源不可读"。
+_PROGRAMMING_ERRORS = (NameError, AttributeError, TypeError, AssertionError)
+
+
+def _short_id(forward_id) -> str:
+    """日志用短 id。防御 None/非字符串，避免日志切片本身抛错丢正文。"""
+    if forward_id is None:
+        return "<none>"
+    text = str(forward_id)
+    return text if len(text) <= 20 else f"{text[:20]}…"
+
 
 def _apply_content_budget(
     messages: list[ParsedMessage],
@@ -61,8 +76,9 @@ def _apply_content_budget(
     """按入队顺序应用总内容预算，返回 (保留消息, 保留图片URL, 是否截断)。
 
     字符预算按 sender + content 累计；图片预算按消息的 image_count 累计，
-    图片 URL 与消息顺序对齐切分。某条消息超出剩余预算时，其后全部截断；
-    首条即使单独超预算也强制保留（保证注入非空，图片可能被舍弃）。
+    图片 URL 与消息顺序对齐切分。字符超预算时后续消息整体截断；图片超预算
+    只裁剪图片、**不丢正文**；首条即使单独超出字符预算也强制保留（保证注入
+    非空）。
 
     Args:
         messages: 解析出的全部消息（已按入队顺序合并）
@@ -78,33 +94,52 @@ def _apply_content_budget(
     total_chars = 0
     total_images = 0
     url_idx = 0
+    dropped = False
     for msg in messages:
         msg_urls = image_urls[url_idx : url_idx + msg.image_count]
         url_idx += msg.image_count
         msg_chars = len(msg.sender) + len(msg.content)
-        if (kept_messages and total_chars + msg_chars > max_chars) or (
-            total_images + msg.image_count > max_images
-        ):
+        if kept_messages and total_chars + msg_chars > max_chars:
+            dropped = True
             break
+        if kept_messages and total_images + msg.image_count > max_images:
+            # 既有语义：非首条消息超出剩余图片预算时，其后按顺序整体截断
+            dropped = True
+            break
+        # 首条不因图片超预算被丢弃：保留正文，只把注入图片裁到上限
+        allowed_images = min(msg.image_count, max(0, max_images - total_images))
+        if allowed_images < msg.image_count:
+            dropped = True
         kept_messages.append(msg)
-        kept_urls.extend(msg_urls)
+        kept_urls.extend(msg_urls[:allowed_images])
         total_chars += msg_chars
-        total_images += msg.image_count
-    else:
-        return kept_messages, kept_urls, False
-    if not kept_messages:
-        kept_messages = [messages[0]]
-        kept_urls = []
-    return kept_messages, kept_urls, True
+        total_images += allowed_images
+    # 首条被强制保留、但单独超出字符预算：没有真正裁剪任何内容，也必须如实披露
+    oversized_first = total_chars > max_chars
+    return kept_messages, kept_urls, dropped or oversized_first
 
 
-@register(
-    "let_me_check",
-    "NoFizz",
-    "智能分析QQ合并转发消息，支持群聊/私聊独立开关与白名单，按需解析注入会话上下文",
-    "2.2.1",
-    "https://github.com/NoFizz/astrbot_plugin_let_me_check",
-)
+def _wrap_injected_text(merged_text: str) -> str:
+    """把转发上下文包成注入到用户消息中的最终文本。
+
+    单独成函数，便于 L1/L2 取证复用同一段包装逻辑，避免测试自造格式。
+    """
+    return f"<forwarded_message_context>\n{merged_text}\n</forwarded_message_context>"
+
+
+def _has_mixed_forward_chain(event) -> bool:
+    """消息链是否"转发 + 其他内容"混排（此时无法保证原始顺序，M6）。"""
+    chain = getattr(getattr(event, "message_obj", None), "message", None) or []
+    has_forward = False
+    has_other = False
+    for segment in chain:
+        if isinstance(segment, (Comp.Forward, Comp.Nodes)):
+            has_forward = True
+        else:
+            has_other = True
+    return has_forward and has_other
+
+
 class let_me_check(Star):
     """智能合并转发消息分析插件"""
 
@@ -234,9 +269,7 @@ class let_me_check(Star):
         #   （避免历史膨胀与后续请求重复下载）。
         # 文字与图片同请求注入，一并交给主管道模型解析（不分开调用）
         req.extra_user_content_parts.append(
-            TextPart(
-                text=f"<forwarded_message_context>\n{merged_text}\n</forwarded_message_context>"
-            )
+            TextPart(text=_wrap_injected_text(merged_text))
         )
         # 图片直通：当前对话模型支持图片输入时，图片原生随请求发给模型（无需转述）
         for url in direct_image_urls:
@@ -247,7 +280,7 @@ class let_me_check(Star):
         # 合并注入日志：一次触发只输出一条；标注解析模型全名
         chat_label = ""
         try:
-            chat_provider = self.context.get_using_provider(umo=umo)
+            chat_provider = await self.context.get_using_provider_async(umo=umo)
             if chat_provider:
                 chat_label = _provider_label(chat_provider)
         except Exception as e:
@@ -291,7 +324,7 @@ class let_me_check(Star):
         # 去重检查
         if self._check_dedup(detect_result.forward_id, umo):
             logger.debug(
-                f"[让我康康] 消息已处理过，跳过: {detect_result.forward_id[:20]}"
+                f"[让我康康] 消息已处理过，跳过: {_short_id(detect_result.forward_id)}"
             )
             return
 
@@ -312,7 +345,7 @@ class let_me_check(Star):
             dropped = queue.pop(0)
             self._remove_dedup(dropped[1].forward_id, umo)
             logger.debug(
-                f"[让我康康] 暂存队列超限，淘汰最旧条目: {dropped[1].forward_id[:20]}"
+                f"[让我康康] 暂存队列超限，淘汰最旧条目: {_short_id(dropped[1].forward_id)}"
             )
 
     def _cleanup_expired_pending(self, umo: str):
@@ -370,9 +403,11 @@ class let_me_check(Star):
         all_image_urls: list[str] = []
         any_success = False
 
-        # 同一批次的全部转发共享同一个协议拉取信号量：
-        # 否则每条 pending 各自新建 Semaphore(8)，并行时会把嵌套并发上限放大 N 倍。
+        # 同一批次的全部转发共享同一个协议拉取信号量与读取次数预算：
+        # 否则每条 pending 各自新建 Semaphore(8)，并行时会把嵌套并发上限放大 N 倍；
+        # 读取次数若不共享，10 条 pending 各自 32 次会放大成 320 次。
         fetch_semaphore = asyncio.Semaphore(_NESTED_FETCH_CONCURRENCY)
+        fetch_counter = [0]
         tasks = [
             asyncio.wait_for(
                 extract_messages(
@@ -382,6 +417,7 @@ class let_me_check(Star):
                     parse_nested=self.parse_nested_forward,
                     max_depth=self.max_nested_depth,
                     fetch_semaphore=fetch_semaphore,
+                    fetch_counter=fetch_counter,
                 ),
                 timeout=_EXTRACT_TIMEOUT,
             )
@@ -392,17 +428,44 @@ class let_me_check(Star):
         )
 
         for (_, detect_result, _), result in zip(pending, results):
-            # 注意：gather(return_exceptions=True) 可能返回 BaseException 子类
-            # （如 CancelledError），其并非 Exception 子类，必须用 BaseException 判断
+            # R4：程序缺陷与外部取消必须向调用者显式失败，不能伪装成"资源不可读"。
+            # asyncio.CancelledError 属 BaseException，须单独判定；TimeoutError 等
+            # 可预期运行期失败仍走下方可见降级（R2）。
+            if isinstance(result, (asyncio.CancelledError, *_PROGRAMMING_ERRORS)):
+                logger.error(
+                    f"[让我康康] 转发解析出现非降级错误，向上传递: "
+                    f"{type(result).__name__}: {result}"
+                )
+                raise result
             if isinstance(result, BaseException):
                 logger.error(
                     f"[让我康康] 解析转发失败: {type(result).__name__}: {result}"
                 )
+                # 清去重：允许用户重发/重试，不把一次可恢复失败变成永久跳过。
                 self._remove_dedup(detect_result.forward_id, umo)
+                any_success = True
+                all_messages.append(
+                    ParsedMessage(
+                        sender="",
+                        content=f"[转发内容读取失败：资源不可读] {REASON_UNAVAILABLE}",
+                        kind=KIND_MARKER,
+                    )
+                )
                 continue
             if not result.messages:
-                logger.info("[让我康康] 转发内容为空，跳过")
+                # 根级失败（资源过期/不可读/合成 id 无 payload）不得静默：
+                # 写入一条带原因码的说明行，让模型与用户都知道"这里没读到"。
+                reason = result.reason or REASON_UNAVAILABLE
+                logger.info(f"[让我康康] 转发内容不可读（{reason}），已写入可见失败说明")
                 self._remove_dedup(detect_result.forward_id, umo)
+                any_success = True
+                all_messages.append(
+                    ParsedMessage(
+                        sender="",
+                        content=f"[转发内容读取失败：资源不可读] {reason}",
+                        kind=KIND_MARKER,
+                    )
+                )
                 continue
             any_success = True
             all_messages.extend(result.messages)
@@ -414,17 +477,36 @@ class let_me_check(Star):
         # 总内容/图片预算：多条暂存合并后可能远超单条上限（10 条 × 200 条消息），
         # 按入队顺序截断，防止上下文溢出、成本陡增或直通图片过多。
         total_message_count = len(all_messages)
+        total_image_count = len(all_image_urls)
         all_messages, all_image_urls, truncated = _apply_content_budget(
             all_messages,
             all_image_urls,
             max_chars=_MAX_TOTAL_CHARS,
             max_images=_MAX_TOTAL_IMAGES,
         )
+        # 预算披露必须如实区分三种情形：真正丢了消息、只裁了图片、以及
+        # 首条超字符预算的兼容例外（没有裁剪任何内容）。笼统写"已按预算裁剪"
+        # 会在 20001 字符首条被完整保留时撒谎。
+        budget_detail = ""
         if truncated:
-            logger.warning(
-                "[让我康康] 转发内容超出单次处理预算，已按入队顺序截断："
-                f"保留 {len(all_messages)}/{total_message_count} 条消息"
-            )
+            dropped_messages = total_message_count - len(all_messages)
+            dropped_images = total_image_count - len(all_image_urls)
+            if dropped_messages > 0:
+                budget_detail = (
+                    "[内容已截断：转发内容超出单次处理预算，"
+                    f"仅保留前 {len(all_messages)}/{total_message_count} 条消息]"
+                )
+            elif dropped_images > 0:
+                budget_detail = (
+                    "[内容已截断：图片数量超出单次处理预算，"
+                    f"已舍弃 {dropped_images} 张图片，正文保留]"
+                )
+            else:
+                budget_detail = (
+                    "[内容已截断：首条消息超出字符预算，"
+                    "已按兼容例外整体保留，未裁剪字符]"
+                )
+            logger.warning(f"[让我康康] 转发内容超出单次处理预算：{budget_detail}")
 
         # 图片处理：
         # - level 3（当前对话模型支持图片输入）→ 图片直通，不转述，原生发给模型
@@ -434,7 +516,9 @@ class let_me_check(Star):
         caption_label: str | None = None
         caption_count = 0
         if all_image_urls:
-            caption_provider, caption_level = self._llm._resolve_caption_provider(umo)
+            caption_provider, caption_level = await self._llm._resolve_caption_provider(
+                umo
+            )
             if caption_provider and caption_level == 3:
                 direct_image_urls = all_image_urls
             else:
@@ -463,9 +547,13 @@ class let_me_check(Star):
             all_messages, image_descriptions, sender_name, is_group
         )
         if truncated:
+            merged_text += f"\n\n{budget_detail} {REASON_TRUNCATED}"
+        # M6：同一条消息里"文字 + 转发"混排时，转发在原链路中的绝对位置无法还原，
+        # 必须显式标注顺序不确定，而不是假装顺序正确。
+        if any(_has_mixed_forward_chain(entry[0]) for entry in pending):
             merged_text += (
-                f"\n\n[内容已截断：转发内容超出单次处理预算，"
-                f"仅保留前 {len(all_messages)}/{total_message_count} 条消息]"
+                "\n\n[顺序可能不准确：转发与其他内容混排] "
+                f"{REASON_ORDER_UNCERTAIN}"
             )
         return merged_text, direct_image_urls, caption_label, caption_count
 

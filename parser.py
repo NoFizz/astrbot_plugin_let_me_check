@@ -1,126 +1,192 @@
+"""转发消息检测与提取入口。
+
+职责边界：
+* :func:`detect_forward` —— 从事件消息链 / 原始消息中识别"这是一条转发"，
+  并尽量把内联 payload 一并取出（内联优先，避免多余协议调用）。
+* :func:`extract_messages` —— 交给 :class:`~.forward_resolver.ForwardResolver`
+  展开成带层级与原因码的消息序列。
+
+历史辅助函数（``_extract_image_url`` / ``_nodes_to_raw_messages`` 等）保留为
+对外可测的薄封装，实际归一化逻辑在 :mod:`astrbot_plugin_let_me_check.forward_normalizer`。
 """
-让我康康 - 转发消息检测与提取
 
-负责：
-- 检测消息链中的合并转发组件（Comp.Forward / Comp.Nodes / 原始 forward 段）
-- 调用协议端 API 获取转发内容
-- 递归解析嵌套转发
-- 提取结构化消息列表
+from __future__ import annotations
 
-解析服务模块：除协议端读取（get_forward_msg）与日志外不写任何状态；
-不依赖 AstrBot 实例，可通过 stub 独立测试。
-"""
-
-import asyncio
-import hashlib
 import json
-from typing import Any
+from hashlib import md5
 
-import astrbot.api.message_components as Comp
 from astrbot.api import logger
+import astrbot.api.message_components as Comp
 
+from . import forward_normalizer as _norm
+from .forward_resolver import ForwardResolver
 from .models import (
-    FILE_PLACEHOLDER,
-    IMAGE_NO_URL_PLACEHOLDER,
-    IMAGE_PLACEHOLDER,
-    VIDEO_PLACEHOLDER,
+    REASON_UNAVAILABLE,
     ForwardDetectResult,
     ForwardSource,
-    ParsedMessage,
     ProcessingResult,
 )
 
-# 单次 get_forward_msg 协议调用超时（秒），与 main.py 外层 _EXTRACT_TIMEOUT 分层
+#: 单次协议读取超时（秒）；调用时读取，允许测试 monkeypatch
 _GET_FORWARD_TIMEOUT = 30
-# 嵌套转发并行获取并发上限，防止对协议端造成瞬时压力
+#: 嵌套读取并发上限；main.py 也以它构造共享信号量
 _NESTED_FETCH_CONCURRENCY = 8
-# 单次解析过程中 get_forward_msg 协议调用总次数上限（防滥用/风控闸门）
+#: 单次触发（可能包含多条 pending）请求的转发读取总次数上限
 _MAX_FORWARD_FETCH = 32
+#: 单棵树允许遍历的节点数上限
+_MAX_TREE_NODES = 500
+
+#: 内联 payload 无 id 时使用的前缀（此 id 不可用于协议读取）
+_SYNTHETIC_ID_PREFIX = "inline_"
+
+
+# ── 检测 ────────────────────────────────────────────────────────
 
 
 def detect_forward(event) -> ForwardDetectResult | None:
-    """检测消息链中的合并转发组件，返回检测结果或 None。
+    """检测事件是否携带合并转发消息。
 
-    检测顺序：
-    1. Comp.Forward 标准组件
-    2. Comp.Nodes 组件（部分协议端）
-    3. 原始消息中的 forward 段（兜底）
+    返回 ``None`` 表示没有；否则返回带 id / 内联 payload / 来源的检测结果。
     """
-    forward_id: str | None = None
-    forward_payload: dict | None = None
-    source = ForwardSource.COMPONENT
+    if event is None:
+        return None
+
+    message_obj = getattr(event, "message_obj", None)
+    chain = getattr(message_obj, "message", None)
 
     try:
-        # 1. 遍历消息链检测标准组件
-        for seg in event.message_obj.message:
-            if isinstance(seg, Comp.Forward):
-                seg_data = getattr(seg, "data", {}) or {}
-                forward_id = (
-                    getattr(seg, "id", None)
-                    or getattr(seg, "resid", None)
-                    or seg_data.get("id")
-                    or seg_data.get("resid")
-                    or seg_data.get("forward_id")
-                )
-                if isinstance(seg_data, dict) and isinstance(
-                    seg_data.get("messages"), list
-                ):
-                    forward_payload = {"messages": seg_data["messages"]}
-                if forward_id:
-                    forward_id = str(forward_id)
-                source = ForwardSource.COMPONENT
-                break
+        from_component = _detect_from_chain(chain)
+        # 原始事件里常带更完整的内联 content（NapCat parseMultMsg 注入），
+        # 组件对象（Comp.Forward 只有 id）会丢掉它——因此两边都看，优先用内联正文。
+        from_raw = _detect_from_raw(getattr(message_obj, "raw_message", None))
 
-            elif isinstance(seg, Comp.Nodes):
-                nodes = getattr(seg, "nodes", [])
-                if nodes:
-                    forward_payload = {"messages": _nodes_to_raw_messages(nodes)}
-                    source = ForwardSource.NODES
-                    break
-
-        # 2. 兜底：从原始消息中查找 forward 段
-        if not forward_id and not forward_payload:
-            raw_msg = getattr(event.message_obj, "raw_message", None)
-            if raw_msg:
-                raw_segments = (
-                    raw_msg.get("message", [])
-                    if isinstance(raw_msg, dict)
-                    else getattr(raw_msg, "message", [])
-                )
-                if isinstance(raw_segments, list):
-                    for rseg in raw_segments:
-                        if not isinstance(rseg, dict):
-                            continue
-                        rtype = rseg.get("type", "")
-                        if rtype in ("forward", "forward_msg", "nodes"):
-                            rdata = rseg.get("data", {}) or {}
-                            forward_id = (
-                                rdata.get("id")
-                                or rdata.get("resid")
-                                or rdata.get("forward_id")
-                            )
-                            if forward_id:
-                                forward_id = str(forward_id)
-                            if isinstance(rdata.get("messages"), list):
-                                forward_payload = {"messages": rdata["messages"]}
-                            source = ForwardSource.RAW
-                            break
-
-    except Exception as e:
-        logger.error(f"[让我康康] 转发检测异常: {type(e).__name__}: {e}")
+        if from_component is not None and from_component.forward_payload is not None:
+            return from_component
+        if from_raw is not None and from_raw.forward_payload is not None:
+            return ForwardDetectResult(
+                forward_id=(
+                    (from_component.forward_id if from_component else None)
+                    or from_raw.forward_id
+                ),
+                forward_payload=from_raw.forward_payload,
+                source=from_component.source if from_component else from_raw.source,
+            )
+        return from_component or from_raw
+    except Exception as exc:  # noqa: BLE001 - 检测失败按"无转发"处理并记录
+        logger.error(f"[让我康康] 检测转发消息失败: {type(exc).__name__}: {exc}")
         return None
 
-    if not forward_id and not forward_payload:
+
+def _detect_from_chain(chain) -> ForwardDetectResult | None:
+    for segment in chain or []:
+        result = _detect_from_segment(segment)
+        if result is not None:
+            return result
+    return None
+
+
+def _detect_from_segment(segment) -> ForwardDetectResult | None:
+    if isinstance(segment, Comp.Forward):
+        payload = _payload_from_segment(segment)
+        forward_id = _norm.extract_forward_id(segment)
+        if payload is not None:
+            return ForwardDetectResult(
+                forward_id=forward_id or _synthetic_id(payload),
+                forward_payload=payload,
+                source=ForwardSource.COMPONENT,
+            )
+        if forward_id:
+            return ForwardDetectResult(
+                forward_id=forward_id, forward_payload=None, source=ForwardSource.COMPONENT
+            )
         return None
 
-    # 无 forward_id 但有内联数据时，生成合成 ID
-    if not forward_id and forward_payload:
-        raw = json.dumps(forward_payload, ensure_ascii=False, sort_keys=True)
-        forward_id = f"inline_{hashlib.md5(raw.encode()).hexdigest()[:16]}"
+    if isinstance(segment, Comp.Nodes):
+        nodes = getattr(segment, "nodes", None) or []
+        payload = {"messages": _nodes_to_raw_messages(nodes)}
+        # 真实 Comp.Nodes 没有协议 id：必须按规范化内容生成稳定本地键，
+        # 否则同 umo 下所有 Nodes 共用 "None" 去重键，第二段不同正文会被误删。
+        return ForwardDetectResult(
+            forward_id=_synthetic_id(payload),
+            forward_payload=payload,
+            source=ForwardSource.NODES,
+        )
 
-    return ForwardDetectResult(
-        forward_id=forward_id, forward_payload=forward_payload, source=source
-    )
+    return None
+
+
+def _detect_from_raw(raw_message) -> ForwardDetectResult | None:
+    if not isinstance(raw_message, dict):
+        return None
+    chain = raw_message.get("message")
+    if not isinstance(chain, list):
+        return None
+
+    for segment in chain:
+        seg_type, data = _norm.parse_segment(segment)
+        seg_type = _norm.normalize_type(seg_type)
+        if seg_type == "forward":
+            nodes = _norm.extract_nodes(data)
+            forward_id = _norm.extract_forward_id(segment)
+            if nodes:
+                return ForwardDetectResult(
+                    forward_id=forward_id or _synthetic_id({"messages": nodes}),
+                    forward_payload={"messages": nodes},
+                    source=ForwardSource.RAW,
+                )
+            if forward_id:
+                return ForwardDetectResult(
+                    forward_id=forward_id, forward_payload=None, source=ForwardSource.RAW
+                )
+        elif seg_type == "nodes":
+            nodes = _norm.extract_nodes(data)
+            if nodes:
+                payload = {"messages": nodes}
+                return ForwardDetectResult(
+                    forward_id=_synthetic_id(payload),
+                    forward_payload=payload,
+                    source=ForwardSource.RAW,
+                )
+        elif seg_type == "node":
+            # M5：顶层单个 OneBot ``type=node`` 也是受支持形态。整个 node 段
+            # （含 nickname/sender 与 content 段列表）作为一个节点交给归一化展开。
+            nodes = _norm.extract_nodes(data)
+            if nodes:
+                payload = {"messages": nodes}
+                return ForwardDetectResult(
+                    forward_id=_synthetic_id(payload),
+                    forward_payload=payload,
+                    source=ForwardSource.RAW,
+                )
+    return None
+
+
+def _payload_from_segment(segment) -> dict | None:
+    """从 ``Comp.Forward`` 上取内联 payload（``data`` 或 ``messages`` 属性）。"""
+    data = getattr(segment, "data", None)
+    if isinstance(data, dict):
+        nodes = _norm.extract_nodes(data)
+        if nodes:
+            return {"messages": nodes}
+
+    messages = getattr(segment, "messages", None)
+    if isinstance(messages, list):
+        nodes = _norm.extract_nodes(messages)
+        if nodes:
+            return {"messages": nodes}
+    return None
+
+
+def _synthetic_id(payload: dict) -> str:
+    """为无 id 的内联 payload 生成稳定的合成 id（不用于协议读取）。"""
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        raw = repr(payload)
+    return f"{_SYNTHETIC_ID_PREFIX}{md5(raw.encode('utf-8')).hexdigest()[:16]}"
+
+
+# ── 提取 ────────────────────────────────────────────────────────
 
 
 async def extract_messages(
@@ -129,396 +195,66 @@ async def extract_messages(
     max_messages: int = 200,
     parse_nested: bool = True,
     max_depth: int = 5,
-    fetch_semaphore: asyncio.Semaphore | None = None,
+    fetch_semaphore=None,
+    fetch_counter: list[int] | None = None,
 ) -> ProcessingResult:
-    """提取合并转发中的消息内容。
+    """展开一条转发消息（含嵌套层）。
 
     Args:
-        event: AiocqhttpMessageEvent 实例（用于调用协议端 API）
-        detect_result: detect_forward 的返回值
-        max_messages: 最大处理消息数
-        parse_nested: 是否解析嵌套转发
-        max_depth: 最大嵌套深度
-        fetch_semaphore: 跨多次解析共享的协议拉取信号量（None 时内部新建），
-            用于限制同一批次并行解析的总并发
+        event: 消息事件（提供 ``bot`` 用于协议读取）。
+        detect_result: :func:`detect_forward` 的结果。
+        max_messages: 单棵树最多产出多少条消息。
+        parse_nested: 是否展开嵌套转发；关闭时未展开层会留下可见原因码。
+        max_depth: 嵌套深度上限（0 表示不展开任何子层）。
+        fetch_semaphore: 跨 pending 共享的读取信号量。
+        fetch_counter: 跨 pending 共享的读取次数计数器（长度 1 的 list）。
 
     Returns:
-        ProcessingResult 包含结构化消息列表和扁平化图片 URL 列表
+        :class:`ProcessingResult`；根级失败时 ``messages`` 为空且 ``reason`` 非空。
     """
-    # 共享解析状态：顶层转发与嵌套转发共用去重集合与拉取计数。
-    # 顶层 ID 先占用 _seen、顶层协议拉取计入 _MAX_FORWARD_FETCH，
-    # 防止顶层内容再次引用自身时被重复拉取。
-    _seen: set[str] = set()
-    _fetch_count: list[int] = [0]
+    if detect_result is None:
+        return ProcessingResult([], [], reason=REASON_UNAVAILABLE)
 
-    messages = await _resolve_raw_messages(event, detect_result, _seen, _fetch_count)
-    if not messages:
-        return ProcessingResult(messages=[], image_urls=[])
-
-    contexts, image_urls = await _parse_nodes(
-        event,
-        messages,
-        max_messages,
-        parse_nested,
-        max_depth,
-        current_depth=0,
-        _semaphore=fetch_semaphore,
-        _seen=_seen,
-        _fetch_count=_fetch_count,
+    resolver = ForwardResolver(
+        client=getattr(event, "bot", None),
+        max_depth=max_depth,
+        max_messages=max_messages,
+        max_nodes=_MAX_TREE_NODES,
+        max_calls=_MAX_FORWARD_FETCH,
+        timeout=_GET_FORWARD_TIMEOUT,
+        semaphore=fetch_semaphore,
+        fetch_counter=fetch_counter,
     )
-    return ProcessingResult(messages=contexts, image_urls=image_urls)
+    return await resolver.resolve(detect_result, parse_nested=parse_nested)
 
 
-# ─── 内部辅助函数 ───────────────────────────────────────────────
-
-
-async def _resolve_raw_messages(
-    event,
-    detect_result: ForwardDetectResult,
-    _seen: set | None = None,
-    _fetch_count: list[int] | None = None,
-) -> list[dict]:
-    """获取原始消息字典列表（从内联数据或协议端 API）。
-
-    Args:
-        event: AiocqhttpMessageEvent 实例（用于调用协议端 API）
-        detect_result: 检测结果
-        _seen: 整棵解析树共享的 forward_id 去重集合（防环）
-        _fetch_count: 整棵解析树共享的协议拉取计数 [count]（总闸门）
-
-    Returns:
-        消息字典列表，跳过/失败时返回空列表
-    """
-    if isinstance(detect_result.forward_payload, dict):
-        messages = _extract_messages_from_forward_data(detect_result.forward_payload)
-        if messages:
-            return messages
-
-    if not detect_result.forward_id:
-        return []
-
-    # 防环去重：同一 forward_id 只拉取一次（预标记，防并发下重复拉取）
-    if _seen is not None:
-        if detect_result.forward_id in _seen:
-            logger.debug(
-                f"[让我康康] 嵌套转发已解析过，跳过: {detect_result.forward_id[:20]}"
-            )
-            return []
-        _seen.add(detect_result.forward_id)
-
-    # 总拉取闸门：达到上限停止（检查与递增必须在 await 前的同一同步段，
-    # 否则并发任务会全部通过闸门）
-    if _fetch_count is not None:
-        if _fetch_count[0] >= _MAX_FORWARD_FETCH:
-            logger.warning(
-                f"[让我康康] 转发拉取次数已达上限（{_MAX_FORWARD_FETCH}），停止解析嵌套转发"
-            )
-            return []
-        _fetch_count[0] += 1
-
-    client = event.bot
-    try:
-        forward_data = await asyncio.wait_for(
-            client.api.call_action("get_forward_msg", id=detect_result.forward_id),
-            timeout=_GET_FORWARD_TIMEOUT,
-        )
-        return _extract_messages_from_forward_data(forward_data)
-    except Exception as e:
-        logger.error(f"[让我康康] 获取合并转发失败: {e}")
-        return []
-
-
-async def _parse_nodes(
-    event,
-    messages: list[dict],
-    max_messages: int,
-    parse_nested: bool,
-    max_depth: int,
-    current_depth: int,
-    _semaphore: asyncio.Semaphore | None = None,
-    _seen: set | None = None,
-    _fetch_count: list[int] | None = None,
-) -> tuple[list[ParsedMessage], list[str]]:
-    """解析消息节点列表，返回 (ParsedMessage 列表, 扁平化图片 URL 列表)
-
-    _seen/_fetch_count 为整棵解析树共享的去重集合与拉取计数（防环 + 总闸门）。
-    """
-    if current_depth > max_depth:
-        return [], []
-
-    contexts: list[ParsedMessage] = []
-    image_urls: list[str] = []
-    message_count = 0
-
-    # 第一遍：收集需要并行解析的嵌套转发（已解析过的 id 不再收集，防环）
-    nested_tasks: list[tuple[int, str]] = []  # (插入位置, nested_id)
-
-    for node in messages:
-        if message_count >= max_messages:
-            break
-
-        sender_name = _extract_sender_name(node)
-        content_chain = _extract_content_chain(node)
-        text_parts: list[str] = []
-        has_video = False
-        image_count = 0
-        node_image_urls: list[str] = []
-
-        if isinstance(content_chain, str):
-            text_parts.append(content_chain)
-        else:
-            if isinstance(content_chain, dict):
-                content_chain = [content_chain]
-            elif not isinstance(content_chain, list):
-                content_chain = [content_chain] if content_chain else []
-
-            for segment in content_chain:
-                seg_type, seg_data = _parse_segment(segment)
-
-                if seg_type is None and isinstance(segment, str):
-                    text_parts.append(segment)
-                elif seg_type in ("text", "plain"):
-                    text_parts.append(seg_data.get("text", ""))
-                elif seg_type == "image":
-                    url = _extract_image_url(seg_data)
-                    if url:
-                        image_count += 1
-                        node_image_urls.append(url)
-                        text_parts.append(IMAGE_PLACEHOLDER)
-                    else:
-                        text_parts.append(IMAGE_NO_URL_PLACEHOLDER)
-                elif seg_type == "video":
-                    has_video = True
-                    text_parts.append(VIDEO_PLACEHOLDER)
-                elif seg_type == "file":
-                    text_parts.append(FILE_PLACEHOLDER)
-                elif (
-                    seg_type == "forward" and parse_nested and current_depth < max_depth
-                ):
-                    nested_id = _extract_forward_id(seg_data)
-                    if nested_id and not (_seen is not None and nested_id in _seen):
-                        nested_tasks.append((len(contexts), nested_id))
-
-        content = "".join(text_parts).strip()
-        if content or image_count > 0 or has_video:
-            contexts.append(
-                ParsedMessage(
-                    sender=sender_name,
-                    content=content,
-                    image_count=image_count,
-                    image_urls=node_image_urls,
-                    has_video=has_video,
-                )
-            )
-            message_count += 1
-
-    # 第二遍：并行解析嵌套转发并插入对应位置
-    if nested_tasks:
-        remaining = max_messages - message_count
-        if remaining > 0:
-            # 整棵解析树共享同一信号量，全局约束并发协议获取次数
-            if _semaphore is None:
-                _semaphore = asyncio.Semaphore(_NESTED_FETCH_CONCURRENCY)
-            # 并行获取所有嵌套转发
-            nested_results = await asyncio.gather(
-                *[
-                    _resolve_nested(
-                        event,
-                        nid,
-                        max_messages,
-                        parse_nested,
-                        max_depth,
-                        current_depth + 1,
-                        _semaphore,
-                        _seen,
-                        _fetch_count,
-                    )
-                    for _, nid in nested_tasks
-                ],
-                return_exceptions=True,
-            )
-            # 从后向前插入，避免索引偏移
-            offset = 0
-            for i, (insert_pos, _) in enumerate(nested_tasks):
-                result = nested_results[i]
-                if isinstance(result, Exception):
-                    logger.warning(f"[让我康康] 嵌套解析失败: {result}")
-                    continue
-                nested_contexts, nested_images = result
-                if nested_contexts:
-                    kept = nested_contexts[: remaining - offset]
-                    if kept:
-                        pos = insert_pos + offset
-                        for j, ctx in enumerate(kept):
-                            contexts.insert(pos + j, ctx)
-                        offset += len(kept)
-
-    # 收集所有图片 URL（按 contexts 顺序扁平化）
-    for ctx in contexts:
-        image_urls.extend(ctx.image_urls)
-
-    return contexts, image_urls
-
-
-async def _resolve_nested(
-    event,
-    nested_id: str,
-    max_messages: int,
-    parse_nested: bool,
-    max_depth: int,
-    depth: int,
-    _semaphore: asyncio.Semaphore,
-    _seen: set | None = None,
-    _fetch_count: list[int] | None = None,
-) -> tuple[list[ParsedMessage], list[str]]:
-    """解析单个嵌套转发"""
-    nested_detect = ForwardDetectResult(
-        forward_id=nested_id, forward_payload=None, source=ForwardSource.COMPONENT
-    )
-    async with _semaphore:
-        raw_msgs = await _resolve_raw_messages(
-            event, nested_detect, _seen, _fetch_count
-        )
-    if not raw_msgs:
-        return [], []
-    return await _parse_nodes(
-        event,
-        raw_msgs,
-        max_messages,
-        parse_nested,
-        max_depth,
-        depth,
-        _semaphore,
-        _seen,
-        _fetch_count,
-    )
+# ── 兼容旧接口的薄封装 ──────────────────────────────────────────
 
 
 def _extract_sender_name(node) -> str:
-    """从节点中提取发送者名称"""
-    if not isinstance(node, dict):
-        return "未知用户"
-    sender_obj = node.get("sender", {}) if isinstance(node.get("sender"), dict) else {}
-    return (
-        sender_obj.get("nickname")
-        or node.get("nickname")
-        or node.get("name")
-        or "未知用户"
-    )
+    return _norm.node_sender(node)
 
 
-def _extract_content_chain(node) -> Any:
-    """从节点中提取消息链"""
-    if not isinstance(node, dict):
-        return []
-    return node.get("content") or node.get("message") or node.get("raw_message") or []
+def _extract_content_chain(node) -> list:
+    return _norm.node_content(node)
 
 
-def _parse_segment(segment) -> tuple[str | None, dict]:
-    """解析单个消息段，返回 (type, data)"""
-    if isinstance(segment, str):
-        return None, {}
-    if isinstance(segment, dict):
-        return segment.get("type"), segment.get("data", {}) or {}
-    return getattr(segment, "type", None), getattr(segment, "data", {}) or {}
+def _parse_segment(segment) -> tuple[str, dict]:
+    return _norm.parse_segment(segment)
 
 
-def _extract_image_url(seg_data: dict) -> str:
-    """从 image 段 data 中提取 URL"""
-    if not isinstance(seg_data, dict):
-        return ""
-    for key in ("url", "source_url", "src", "origin", "origin_url"):
-        value = seg_data.get(key)
-        if isinstance(value, str) and value.strip().startswith(("http://", "https://")):
-            return value.strip()
-    file_value = seg_data.get("file")
-    if isinstance(file_value, str) and file_value.strip().startswith(
-        ("http://", "https://")
-    ):
-        return file_value.strip()
-    return ""
+def _extract_image_url(segment_or_data) -> str:
+    return _norm.extract_image_url(segment_or_data)
 
 
-def _extract_forward_id(seg_data: dict) -> str | None:
-    """从 forward 段 data 中提取 forward_id"""
-    if not isinstance(seg_data, dict):
-        return None
-    for key in ("id", "resid", "forward_id"):
-        value = seg_data.get(key)
-        if value:
-            return str(value)
-    return None
+def _extract_forward_id(segment_or_data) -> str:
+    return _norm.extract_forward_id(segment_or_data)
 
 
-def _nodes_to_raw_messages(nodes: list) -> list[dict]:
-    """将 Comp.Nodes 中的 Node 组件转换为原始消息字典列表"""
-    messages = []
-    for node in nodes:
-        name = getattr(node, "name", "") or "未知用户"
-        uin = getattr(node, "uin", "") or ""
-        content_chain = getattr(node, "content", []) or []
-
-        segments = []
-        for comp in content_chain:
-            comp_type = getattr(comp, "type", None)
-            if comp_type is None:
-                continue
-            type_str = (
-                comp_type.value if hasattr(comp_type, "value") else str(comp_type)
-            )
-            type_str = type_str.lower()
-            data = {}
-            if type_str in ("plain", "text"):
-                data = {"text": getattr(comp, "text", "")}
-                type_str = "text"
-            elif type_str == "image":
-                data = {
-                    "url": getattr(comp, "url", "") or "",
-                    "file": getattr(comp, "file", "") or "",
-                }
-            elif type_str == "video":
-                data = {
-                    "url": getattr(comp, "url", "") or "",
-                    "file": getattr(comp, "file", "") or "",
-                }
-            elif type_str == "forward":
-                data = {"id": getattr(comp, "id", "") or ""}
-            else:
-                data = getattr(comp, "data", {}) or {}
-            segments.append({"type": type_str, "data": data})
-
-        messages.append(
-            {
-                "sender": {"nickname": name, "user_id": uin},
-                "nickname": name,
-                "content": segments,
-            }
-        )
-    return messages
+def _extract_messages_from_forward_data(forward_data) -> list[dict]:
+    return _norm.extract_nodes(forward_data)
 
 
-def _extract_messages_from_forward_data(forward_data: Any) -> list[dict]:
-    """兼容不同协议端返回结构，提取 messages 列表"""
-    if isinstance(forward_data, list):
-        return [x for x in forward_data if isinstance(x, dict)]
-    if not isinstance(forward_data, dict):
-        return []
-
-    messages = forward_data.get("messages")
-    if isinstance(messages, list):
-        return [x for x in messages if isinstance(x, dict)]
-
-    message_list = forward_data.get("message")
-    if isinstance(message_list, list):
-        return [x for x in message_list if isinstance(x, dict)]
-
-    data_obj = forward_data.get("data")
-    if isinstance(data_obj, dict):
-        messages = data_obj.get("messages")
-        if isinstance(messages, list):
-            return [x for x in messages if isinstance(x, dict)]
-        message_list = data_obj.get("message")
-        if isinstance(message_list, list):
-            return [x for x in message_list if isinstance(x, dict)]
-
-    return []
+def _nodes_to_raw_messages(nodes) -> list[dict]:
+    """把 ``Comp.Nodes`` 的节点对象转成 OneBot 风格的节点 dict。"""
+    return [_norm.to_raw_node(node) for node in (nodes or [])]

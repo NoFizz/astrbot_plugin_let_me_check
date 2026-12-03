@@ -3,7 +3,9 @@ chat line building and reply generation."""
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from astrbot.api import logger
 
 from astrbot_plugin_let_me_check.llm_service import LLMService
@@ -35,7 +37,7 @@ def make_context(provider=None, ltm_provider=None, provider_ltm_settings=None):
 
     return SimpleNamespace(
         get_provider_by_id=get_provider_by_id,
-        get_using_provider=lambda umo=None: provider,
+        get_using_provider_async=AsyncMock(return_value=provider),
         get_config=lambda umo=None: {
             "provider_settings": {},
             "provider_ltm_settings": provider_ltm_settings or {},
@@ -95,7 +97,37 @@ def test_caption_provider_falls_back_to_using_provider():
     provider = FakeProvider()
     context = make_context(provider)
     svc = LLMService(context, {})
-    assert svc._get_caption_provider("umo-x") is provider
+    assert asyncio.run(svc._get_caption_provider("umo-x")) is provider
+    context.get_using_provider_async.assert_awaited_once_with(umo="umo-x")
+
+
+def test_caption_provider_falls_back_when_async_lookup_raises():
+    ltm = FakeProvider()
+    ltm.pid = "ltm-cap"
+    context = make_context(
+        ltm_provider=ltm,
+        provider_ltm_settings={"image_caption_provider_id": ltm.pid},
+    )
+    context.get_using_provider_async.side_effect = ValueError("provider lookup failed")
+
+    result = asyncio.run(LLMService(context, {})._resolve_caption_provider("umo-x"))
+
+    assert result == (ltm, 4)
+    context.get_using_provider_async.assert_awaited_once_with(umo="umo-x")
+    assert (
+        "warning",
+        "[让我康康] 获取当前对话模型失败: ValueError: provider lookup failed",
+    ) in logger.logs
+
+
+def test_caption_provider_propagates_cancelled_lookup():
+    context = make_context()
+    context.get_using_provider_async.side_effect = asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(LLMService(context, {})._resolve_caption_provider("umo-x"))
+
+    context.get_using_provider_async.assert_awaited_once_with(umo="umo-x")
 
 
 def test_supports_image_input_semantics():
@@ -124,7 +156,7 @@ def test_caption_provider_skips_text_only_fallback_model():
     provider.provider_config = {"id": "chat-1", "modalities": ["text"]}
     context = make_context(provider)
     svc = LLMService(context, {})
-    assert svc._get_caption_provider("umo-x") is None
+    assert asyncio.run(svc._get_caption_provider("umo-x")) is None
     warnings = [msg for lvl, msg in logger.logs if lvl == "warning"]
     assert any("不支持图片输入" in msg for msg in warnings)
 
@@ -142,7 +174,7 @@ def test_caption_provider_prefers_ltm_model_over_errors():
         provider_ltm_settings={"image_caption_provider_id": "ltm-cap"},
     )
     svc = LLMService(context, {})
-    assert svc._get_caption_provider("umo-x") is ltm
+    assert asyncio.run(svc._get_caption_provider("umo-x")) is ltm
 
 
 def test_caption_provider_errors_when_all_levels_unavailable():
@@ -151,7 +183,7 @@ def test_caption_provider_errors_when_all_levels_unavailable():
     chat.provider_config = {"id": "chat-1", "modalities": ["text"]}  # 不支持图片
     context = make_context(provider=chat)
     svc = LLMService(context, {})
-    assert svc._get_caption_provider("umo-x") is None
+    assert asyncio.run(svc._get_caption_provider("umo-x")) is None
     errors = [msg for lvl, msg in logger.logs if lvl == "error"]
     assert any("未配置" in msg and "群聊图片转述模型" in msg for msg in errors)
 
@@ -164,7 +196,7 @@ def test_resolve_caption_provider_reports_level():
     plug.provider_config = {"id": "plug-cap", "modalities": ["image"]}
     ctx1 = make_context(provider=plug)
     svc1 = LLMService(ctx1, {"image_caption_provider_id": "plug-cap"})
-    p1, l1 = svc1._resolve_caption_provider("umo-x")
+    p1, l1 = asyncio.run(svc1._resolve_caption_provider("umo-x"))
     assert p1 is plug and l1 == 1
 
     # level 3: 当前对话模型（支持图片输入）
@@ -172,7 +204,7 @@ def test_resolve_caption_provider_reports_level():
     chat.provider_config = {"id": "chat-1", "modalities": ["image"]}
     ctx3 = make_context(provider=chat)
     svc3 = LLMService(ctx3, {})
-    p3, l3 = svc3._resolve_caption_provider("umo-x")
+    p3, l3 = asyncio.run(svc3._resolve_caption_provider("umo-x"))
     assert p3 is chat and l3 == 3
 
     # level 0: 全部不可用（对话模型不支持图片、无 ltm）
@@ -180,7 +212,7 @@ def test_resolve_caption_provider_reports_level():
     chat0.provider_config = {"id": "chat-0", "modalities": ["text"]}
     ctx0 = make_context(provider=chat0)
     svc0 = LLMService(ctx0, {})
-    p0, l0 = svc0._resolve_caption_provider("umo-x")
+    p0, l0 = asyncio.run(svc0._resolve_caption_provider("umo-x"))
     assert p0 is None and l0 == 0
 
 

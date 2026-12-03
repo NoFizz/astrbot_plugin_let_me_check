@@ -135,7 +135,12 @@ def test_extract_messages_max_messages_truncation(make_event):
     )
     event = make_event(segments=[Forward(data=payload)])
     result = asyncio.run(extract_messages(event, detect_forward(event), max_messages=3))
-    assert len(result.messages) == 3
+    # 预算截断保留 3 条真实消息，并追加一条可见的 #forward-budget 说明行
+    real = [msg for msg in result.messages if msg.kind == "message"]
+    assert len(real) == 3
+    assert [msg.content for msg in real] == ["m0", "m1", "m2"]
+    markers = [msg for msg in result.messages if msg.kind == "marker"]
+    assert markers and "#forward-budget" in markers[0].content
 
 
 def test_extract_messages_empty_forward(make_event):
@@ -404,6 +409,9 @@ def test_total_forward_fetch_capped(make_event):
             event.bot = bot
             result = await extract_messages(event, detect_forward(event))
             assert bot.calls <= 5
+            # 被预算拦下的嵌套层必须可见，不得静默丢段
+            joined = "\n".join(msg.content for msg in result.messages)
+            assert "#forward-budget" in joined
         finally:
             if original is None:
                 del parser_mod._MAX_FORWARD_FETCH

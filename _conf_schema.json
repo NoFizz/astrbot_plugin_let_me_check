@@ -51,19 +51,19 @@
     "description": "最大处理消息数",
     "type": "int",
     "default": 200,
-    "hint": "单次分析最多处理的聊天记录条数，超过此数量将截断。"
+    "hint": "单次分析最多处理的聊天记录条数（1-2000，默认 200），超过此数量将截断并以 #forward-truncated 标注。"
   },
   "parse_nested_forward": {
     "description": "解析嵌套合并转发",
     "type": "bool",
     "default": true,
-    "hint": "开启后，会尝试解析合并转发中嵌套的其他合并转发消息。"
+    "hint": "开启后，内联 content 的多层嵌套会在内存中递归展开；只有 id 的层会做有限次数的协议兜底读取。关闭后嵌套层会留下可见的未展开说明（#forward-unavailable），不会静默丢弃。"
   },
   "max_nested_depth": {
     "description": "最大嵌套深度",
     "type": "int",
     "default": 5,
-    "hint": "解析嵌套合并转发的最大深度，防止无限递归。"
+    "hint": "解析嵌套合并转发的最大深度（0-10，默认 5，0 表示不展开子层）；超过深度的子转发会以 #forward-budget 说明行标注，不会静默丢弃。"
   },
   "model_config": {
     "description": "模型配置",

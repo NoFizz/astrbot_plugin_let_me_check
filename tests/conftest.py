@@ -6,6 +6,7 @@ The stubs mirror the real component shapes (``Forward``/``Nodes`` segments,
 that the plugin actually relies on.
 """
 
+import os
 import sys
 import types
 from pathlib import Path
@@ -67,6 +68,18 @@ _logger_mod = _leaf_module(
     exception=_log_collector("exception"),
 )
 _logger_mod.logs = _log_records
+
+
+@pytest.fixture
+def astrbot_test_core_root():
+    """Use an explicit checkout for offline integration probes, never the runtime root."""
+    configured = os.environ.get("ASTRBOT_TEST_CORE_ROOT")
+    if not configured:
+        pytest.skip("设置 ASTRBOT_TEST_CORE_ROOT 指向 AstrBot 源码根以运行离线组装测试")
+    root = Path(configured).resolve()
+    if not (root / "astrbot" / "__init__.py").is_file():
+        pytest.fail("ASTRBOT_TEST_CORE_ROOT 未指向有效的 AstrBot 源码根")
+    return root
 
 
 @pytest.fixture(autouse=True)
@@ -149,14 +162,7 @@ class Star:
         self.context = context
 
 
-def register(name, author, desc, version, repo_url):
-    def deco(cls):
-        return cls
-
-    return deco
-
-
-_leaf_module("astrbot.api.star", Context=Context, Star=Star, register=register)
+_leaf_module("astrbot.api.star", Context=Context, Star=Star)
 
 # ── astrbot.api.provider ───────────────────────────────────────
 class ProviderRequest:
