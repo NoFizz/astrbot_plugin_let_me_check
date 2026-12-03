@@ -3,9 +3,13 @@
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
+
+import pytest
 
 from astrbot.api import logger
-from astrbot_plugin_let_me_check.main import let_me_check
+from astrbot_plugin_let_me_check.main import _apply_content_budget, let_me_check
+from astrbot_plugin_let_me_check.models import ParsedMessage
 from astrbot_plugin_let_me_check.parser import detect_forward
 
 from astrbot.api.message_components import Forward, Text
@@ -25,7 +29,13 @@ def make_plugin():
             "image_caption_enabled": True,
         },
     }
-    return let_me_check(SimpleNamespace(), config)
+    context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=None))
+    return let_me_check(context, config)
+
+
+def _text_seg(value):
+    """构造 OneBot 文本段（修复历史遗漏：此函数曾被引用但从未定义）。"""
+    return {"type": "text", "data": {"text": value}}
 
 
 def _fwd_payload(text="你好"):
@@ -219,9 +229,12 @@ def test_trigger_without_pending_no_injection(make_event):
     asyncio.run(scenario())
 
 
-def test_process_pending_handles_cancelled_error_result(make_event):
-    """gather(return_exceptions=True) 可能返回 CancelledError（BaseException 子类），
-    必须以 BaseException 判断，避免访问 result.messages 时抛 AttributeError。"""
+def test_process_pending_propagates_cancelled_error(make_event):
+    """外部取消必须继续传播，不能被汇总边界吞成成功 marker 或空结果。
+
+    契约加强（t12/R4）：旧实现把 CancelledError 当作普通失败跳过；现在必须
+    让取消信号到达调用者，否则上层无法正确终止本次 LLM 请求。
+    """
     plugin = make_plugin()
 
     class _CancelledBot:
@@ -237,10 +250,10 @@ def test_process_pending_handles_cancelled_error_result(make_event):
         event.bot = _CancelledBot()
         detect_result = detect_forward(event)
         assert detect_result is not None
-        result = await plugin._process_pending(
-            umo, [(event, detect_result, time.monotonic())]
-        )
-        assert result == (None, [], None, 0)
+        with pytest.raises(asyncio.CancelledError):
+            await plugin._process_pending(
+                umo, [(event, detect_result, time.monotonic())]
+            )
 
     asyncio.run(scenario())
 
@@ -264,7 +277,7 @@ def test_on_llm_request_logs_chat_model(make_event):
         model_name = "main-chat-model"
         provider_config = {"id": "chat-cfg"}
 
-    plugin.context.get_using_provider = lambda umo=None: _ChatProvider()
+    plugin.context.get_using_provider_async = AsyncMock(return_value=_ChatProvider())
 
     async def scenario():
         umo = "aiocqhttp:GroupMessage:123456"
@@ -275,6 +288,7 @@ def test_on_llm_request_logs_chat_model(make_event):
         trigger = make_event(segments=[Text(text="看看")], umo=umo)
         req = ProviderRequest()
         await plugin.on_llm_request(trigger, req)
+        plugin.context.get_using_provider_async.assert_awaited_once_with(umo=umo)
         infos = [msg for lvl, msg in logger.logs if lvl == "info"]
         assert any(
             "已注入转发上下文" in msg and "chat-cfg" in msg
@@ -297,8 +311,8 @@ def test_direct_image_injection_when_chat_model_multimodal(make_event):
         model_name = "mimo-v2.5"
         provider_config = {"id": "chat-mimo", "modalities": ["text", "image"]}
 
-    # 补齐真实 AstrBot Context 的方法（make_plugin 用空 SimpleNamespace）
-    plugin.context.get_using_provider = lambda umo=None: _ChatProvider()
+    # 补齐图片模型解析所需的 Context 方法
+    plugin.context.get_using_provider_async = AsyncMock(return_value=_ChatProvider())
     plugin.context.get_provider_by_id = lambda pid: None
     plugin.context.get_config = lambda umo=None: {
         "provider_settings": {},
@@ -306,8 +320,7 @@ def test_direct_image_injection_when_chat_model_multimodal(make_event):
     }
 
     # 给 LLMService 注入可记录的 provider，验证 describe_images 未被调用
-    calls = []
-    plugin._llm.describe_images = lambda *a, **k: calls.append(a) or ["(图片)"]
+    plugin._llm.describe_images = AsyncMock()
 
     async def scenario():
         umo = "aiocqhttp:GroupMessage:123456"
@@ -321,8 +334,12 @@ def test_direct_image_injection_when_chat_model_multimodal(make_event):
         req = ProviderRequest()
         await plugin.on_llm_request(trigger, req)
 
-        # 转述未被调用
-        assert calls == []
+        # 直通模型查找和日志查询都携带同一个会话标识；不触发图片转述。
+        assert plugin.context.get_using_provider_async.await_args_list == [
+            call(umo=umo),
+            call(umo=umo),
+        ]
+        plugin._llm.describe_images.assert_not_called()
         # 注入包含 ImageURLPart 且 mark_as_temp
         parts = req.extra_user_content_parts
         img_parts = [p for p in parts if isinstance(p, ImageURLPart)]
@@ -401,6 +418,13 @@ def test_cross_pending_share_fetch_semaphore(make_event):
             # 共享信号量将嵌套拉取总并发压到 2，而不是 4 条 × 单树上限
             assert max(b.max_active for b in bots) <= 2
             assert umo not in plugin._pending
+            # 正文断言：FakeBot 的嵌套正文必须真的进入注入文本。
+            # 此前 _text_seg 未定义、NameError 被 parser 吞掉，导致本用例假绿。
+            body = "".join(
+                part.text for part in req.extra_user_content_parts if hasattr(part, "text")
+            )
+            assert "nested-n-0-0" in body
+            assert "nested-n-3-3" in body
         finally:
             if original is None:
                 del main_mod._NESTED_FETCH_CONCURRENCY
@@ -574,6 +598,57 @@ def test_total_budget_under_limit_no_marker(make_event):
         assert "[内容已截断" not in text
 
     asyncio.run(scenario())
+
+
+def test_budget_keeps_first_body_when_single_message_has_21_images():
+    """V5 回归：首条"正文 + 21 张图"不得因图片超预算把整条（含正文）丢弃。
+
+    修复前 ``_apply_content_budget`` 在首条图片超限时直接 ``break``，此时还没有
+    任何消息入列，最终返回空列表 + ``truncated=False``，注入只剩空包装。
+    修复后：保留正文、仅把图片裁到上限，并如实返回 ``truncated=True``。
+    """
+    message = ParsedMessage(
+        sender="甲",
+        content="首条正文" + "[图片]" * 21,
+        image_count=21,
+    )
+    urls = [f"https://img.example.com/{i}.jpg" for i in range(21)]
+
+    kept, kept_urls, truncated = _apply_content_budget([message], urls, 20000, 20)
+
+    assert len(kept) == 1
+    assert kept[0].content.startswith("首条正文")
+    assert len(kept_urls) == 20
+    assert kept_urls == urls[:20]
+    assert truncated is True
+
+
+def test_budget_still_truncates_following_messages_when_images_exceed():
+    """既有语义不变：非首条消息超出剩余图片预算时，其后按顺序整体截断。"""
+    first = ParsedMessage(sender="甲", content="[图片]" * 20, image_count=20)
+    second = ParsedMessage(sender="乙", content="后续正文[图片]", image_count=1)
+    urls = [f"https://img.example.com/{i}.jpg" for i in range(21)]
+
+    kept, kept_urls, truncated = _apply_content_budget(
+        [first, second], urls, 20000, 20
+    )
+
+    assert len(kept) == 1
+    assert kept[0] is first
+    assert kept_urls == urls[:20]
+    assert truncated is True
+
+
+def test_budget_flags_char_oversize_first_message_without_clipping():
+    """首条单独超字符预算：正文完整保留，但必须披露截断（不谎称裁剪）。"""
+    message = ParsedMessage(sender="甲", content="x" * 20001)
+
+    kept, kept_urls, truncated = _apply_content_budget([message], [], 20000, 20)
+
+    assert len(kept) == 1
+    assert len(kept[0].content) == 20001
+    assert kept_urls == []
+    assert truncated is True
 
 
 def _img_fwd_payload(img_url):

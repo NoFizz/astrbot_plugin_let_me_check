@@ -1,8 +1,9 @@
 name: astrbot_plugin_let_me_check
-desc: 自动解析QQ合并转发消息（支持嵌套转发和图片转述），结合会话上下文调用LLM生成自然回复，支持群聊/私聊独立开关与白名单控制。
-version: "2.2.1"
+desc: 按需解析 QQ 合并转发，支持多层嵌套与图片转述，并将解析内容加入当前对话请求。群聊和私聊可分别启用及设置白名单；2.3.2 适配 AstrBot 4.30 接口。
+version: "2.3.2"
+astrbot_version: ">=4.27.3,<5"
 author: NoFizz
-repo: https://github.com/NoFizz/astrbot_plugin_let_me_check
+repo: https://github.com/cmdst/astrbot_plugin_let_me_check
 support_platforms:
   - aiocqhttp
 tags:
@@ -14,4 +15,4 @@ tags:
 license: "AGPL-3.0"
 python_version: ">=3.10"
 display_name: "让我康康"
-short_desc: "收到QQ合并转发消息时，自动解析内容并结合上下文智能回复。"
+short_desc: "按需解析 QQ 多层合并转发；2.3.2 适配 AstrBot 4.30。"

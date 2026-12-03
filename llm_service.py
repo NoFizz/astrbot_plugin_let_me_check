@@ -11,7 +11,7 @@ import asyncio
 from astrbot.api import logger
 from astrbot.core.provider.provider import Provider
 
-from .models import ParsedMessage
+from .models import KIND_MARKER, ParsedMessage
 
 
 def _provider_label(provider) -> str:
@@ -65,7 +65,9 @@ class LLMService:
             return True
         return "image" in modalities
 
-    def _resolve_caption_provider(self, umo: str = "") -> tuple[Provider | None, int]:
+    async def _resolve_caption_provider(
+        self, umo: str = ""
+    ) -> tuple[Provider | None, int]:
         """按回退链解析图片转述模型，返回 (provider, level)。
 
         level 含义：
@@ -108,7 +110,7 @@ class LLMService:
         # 3. 当前会话的对话模型（仅当支持图片输入）
         if umo:
             try:
-                provider = self._context.get_using_provider(umo=umo)
+                provider = await self._context.get_using_provider_async(umo=umo)
                 if provider and isinstance(provider, Provider):
                     if self._supports_image_input(provider):
                         logger.debug(
@@ -138,9 +140,9 @@ class LLMService:
         )
         return None, 0
 
-    def _get_caption_provider(self, umo: str = "") -> Provider | None:
+    async def _get_caption_provider(self, umo: str = "") -> Provider | None:
         """获取图片转述模型提供商（回退链结果，见 _resolve_caption_provider）。"""
-        provider, _ = self._resolve_caption_provider(umo)
+        provider, _ = await self._resolve_caption_provider(umo)
         return provider
 
     # ─── 图片转述 ─────────────────────────────────────────────
@@ -161,7 +163,7 @@ class LLMService:
         if not self._image_caption_enabled:
             return ["(图片)"] * len(urls)
 
-        provider = self._get_caption_provider(umo)
+        provider = await self._get_caption_provider(umo)
         if not provider:
             return ["(图片)"] * len(urls)
 
@@ -186,7 +188,7 @@ class LLMService:
                     logger.warning(f"[让我康康] 图片描述失败: {type(e).__name__}: {e}")
                     caption_map[url] = "(图片)"
 
-        await asyncio.gather(*[_caption_one(url) for url in unique_urls])
+        await asyncio.gather(*(_caption_one(url) for url in unique_urls))
 
         # 按原始顺序映射结果
         return [caption_map.get(url, "(图片)") for url in urls]
@@ -209,10 +211,21 @@ class LLMService:
     def _build_chat_lines(
         self, messages: list[ParsedMessage], image_descriptions: list[str]
     ) -> list[str]:
-        """构建聊天行列表，将图片占位符替换为描述"""
+        """构建聊天行列表，将图片占位符替换为描述。
+
+        行格式约定：
+
+        * 普通消息（``depth == 0``）：``发送者: 内容``，与历史版本完全一致；
+        * 嵌套层消息（``depth > 0``）：``[层 N｜状态 ...] 发送者: 内容``；
+        * 失败/降级说明行（``kind == marker``）：原样输出（正文已含原因码）。
+        """
         lines = []
         desc_idx = 0
         for msg in messages:
+            if msg.kind == KIND_MARKER:
+                lines.append(msg.content)
+                continue
+
             line_content = msg.content
             if msg.image_count > 0:
                 for _ in range(msg.image_count):
@@ -223,5 +236,11 @@ class LLMService:
                         desc_idx += 1
             if msg.has_video:
                 line_content += " [视频]"
-            lines.append(f"{msg.sender}: {line_content}")
+
+            if msg.depth > 0:
+                lines.append(
+                    f"[层 {msg.depth}｜状态 {msg.status}] {msg.sender}: {line_content}"
+                )
+            else:
+                lines.append(f"{msg.sender}: {line_content}")
         return lines
